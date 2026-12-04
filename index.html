@@ -13,46 +13,82 @@
             box-sizing: border-box;
         }
 
+        #barra {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+            padding: 10px;
+            font-family: sans-serif;
+        }
+
         #container {
             display: flex;
             height: 90vh;
         }
 
-        textarea,
         iframe {
-            width: 100vh;
-            height: 100vh;
+            width: 100%;
+            height: 100%;
             border: none;
-            resize: none;
-            padding: 10px;
-            font-size: 16px;
-        }
-
-        textarea {
-            border-right: 1px solid #ccc;
         }
     </style>
 </head>
 
 <body>
+    <div id="barra">
+        <label for="documento">Documento:</label>
+        <select id="documento">
+            <option value="danfe">DANFe (public/nfe.xml)</option>
+            <option value="danfce">DANFCe (public/nfce.xml)</option>
+            <option value="danfse">DANFSe (public/NFSe.xml)</option>
+            <option value="dav55">DAV55 (public/dav55.json)</option>
+        </select>
+        <span id="status"></span>
+    </div>
     <div id="container">
         <iframe id="meuIframe" src=""></iframe>
     </div>
 
-    <script type="module" async>
-        import { DAV55, DANFe, DANFCe } from './src/index.ts'; // descomente se o arquivo existir
-        //const textarea = document.getElementById("meuTextarea");
-        //textarea.addEventListener("input", onChangeTexto);
+    <script type="module">
+        import { DANFe, DANFCe, DANFSe, DAV55 } from './src/index.ts';
 
-        DANFCe({ xml: await fetch("/DANFE.xml").then(res => res.text()), logo: "http://localhost:5173/logo.jpg", orcamento: true }).then(res => {
-            console.log(res)
-            const blob = new Blob([res], { type: 'application/pdf' }); // <- usa res direto
-            const url = URL.createObjectURL(blob);
-            document.querySelector("#meuIframe").src = url;
-        });
+        const documentos = {
+            danfe: { arquivo: "/nfe.xml", gerar: (xml) => DANFe({ xml }) },
+            danfce: { arquivo: "/nfce.xml", gerar: (xml) => DANFCe({ xml }) },
+            danfse: { arquivo: "/NFSe.xml", gerar: (xml) => DANFSe({ xml }) },
+            // O DAV55 recebe um objeto, não um XML
+            dav55: { arquivo: "/dav55.json", gerar: (json) => DAV55({ xml: JSON.parse(json), orcamento: true }) },
+        };
 
+        const status = document.querySelector("#status");
+        const iframe = document.querySelector("#meuIframe");
+        const select = document.querySelector("#documento");
 
+        async function gerar() {
+            const { arquivo, gerar } = documentos[select.value];
+            status.textContent = `Carregando public${arquivo}...`;
+            try {
+                const response = await fetch(arquivo);
+                if (!response.ok) {
+                    throw new Error(`Falha ao carregar ${arquivo}: HTTP ${response.status}`);
+                }
+
+                const pdf = await gerar(await response.text());
+                if (iframe.src) URL.revokeObjectURL(iframe.src);
+                iframe.src = URL.createObjectURL(new Blob([pdf], { type: "application/pdf" }));
+                status.textContent = `PDF gerado a partir de public${arquivo}.`;
+            } catch (error) {
+                console.error("Não foi possível gerar o PDF:", error);
+                status.textContent = error instanceof Error ? error.message : String(error);
+            }
+        }
+
+        // Permite abrir direto um documento: /?doc=danfe | danfce | danfse | dav55
+        const doc = new URLSearchParams(location.search).get("doc");
+        if (doc && documentos[doc]) select.value = doc;
+
+        select.addEventListener("change", gerar);
+        gerar();
     </script>
 </body>
-
 </html>

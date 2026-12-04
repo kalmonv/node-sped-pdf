@@ -1,13 +1,25 @@
 import { PDFDocument, StandardFonts, rgb, PDFFont } from "pdf-lib"
 import { XMLParser } from "fast-xml-parser"
-import JsBarcode from "jsbarcode"
-import canvas from "canvas"
+import { incorporarImagem, fontePadrao, limparTexto, dataBR, horaBR, type FonteImagem } from "./comum"
 
-interface XmlData {
+export interface XmlData {
     [key: string]: any; // permite outras tags sem erro
 }
 
-const DAV55 = async (data: { xml: XmlData, logo?: any | null, imgDemo?: string | null, orcamento?: boolean } = { xml: {} as XmlData }) => {
+export type DAV55Options = {
+    /** Dados do documento (objeto, não XML). Veja docs/DAV.md. */
+    xml: XmlData;
+    /** Logo do emitente: URL (http/https), data URL, base64 ou bytes de uma imagem PNG/JPG. */
+    logo?: FonteImagem | null;
+    /** Imagem de marca d'água, nos mesmos formatos da logo. */
+    imgDemo?: FonteImagem | null;
+    /** Imprime como orçamento. */
+    orcamento?: boolean;
+    /** Exibe "Powered by @node-sped-pdf". Padrão: true. */
+    creditos?: boolean;
+}
+
+const DAV55 = async (data: DAV55Options = { xml: {} as XmlData }): Promise<Uint8Array> => {
     const parser = new XMLParser({
         ignoreAttributes: false,
         attributeNamePrefix: "@",
@@ -20,14 +32,12 @@ const DAV55 = async (data: { xml: XmlData, logo?: any | null, imgDemo?: string |
         width: number;
         height: number;
         mtBlock: number;
-        barCode: string | null;
     } = {
         doc: await PDFDocument.create(),
         pages: [],
         width: 0,
         height: 0,
         mtBlock: 0,
-        barCode: null
     }, isBrowser = typeof window !== 'undefined',
         xml = data.xml,
         logo = data.logo,
@@ -111,13 +121,13 @@ const DAV55 = async (data: { xml: XmlData, logo?: any | null, imgDemo?: string |
 
         switch (fontStyle) {
             case 'negrito':
-                font = await PDF.doc.embedFont(StandardFonts.TimesRomanBold);
+                font = await fontePadrao(PDF.doc, StandardFonts.TimesRomanBold);
                 break;
             case 'italic':
-                font = await PDF.doc.embedFont(StandardFonts.TimesRomanItalic);
+                font = await fontePadrao(PDF.doc, StandardFonts.TimesRomanItalic);
                 break;
             default:
-                font = await PDF.doc.embedFont(StandardFonts.TimesRoman);
+                font = await fontePadrao(PDF.doc, StandardFonts.TimesRoman);
         }
 
         // Garante que maxWidth não ultrapasse a largura da página
@@ -152,6 +162,8 @@ const DAV55 = async (data: { xml: XmlData, logo?: any | null, imgDemo?: string |
 
 
     function wrapText(text: string, maxWidth: number, font: PDFFont, fontSize: number): string[] {
+        // Caracteres fora do WinAnsi (ex.: emojis) viram "?" em vez de derrubar a geração
+        text = limparTexto(text, font);
         const words = text.split(' ');
         const lines: string[] = [];
         let line = '';
@@ -186,8 +198,33 @@ const DAV55 = async (data: { xml: XmlData, logo?: any | null, imgDemo?: string |
             // Formata CNPJ: 00.000.000/0000-00
             return numeros.replace(/(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})/, '$1.$2.$3/$4-$5');
         } else {
-            return valor;
+            return valor || "";
         }
+    }
+
+    // Junta só as partes preenchidas, evitando separadores sobrando (ex.: "- , , N°")
+    function juntar(separador: string, ...partes: any[]): string {
+        return partes.map(p => (p === undefined || p === null || p === false) ? "" : String(p).trim()).filter(Boolean).join(separador);
+    }
+
+    // "CNPJ/CPF 00.000.000/0000-00" ou vazio quando não houver documento
+    function rotuloDocumento(pessoa: any): string {
+        const doc = embCNPJCPF(pessoa?.CPF || pessoa?.CNPJ || "");
+        return doc ? `CNPJ/CPF ${doc}` : "";
+    }
+
+    // Endereço no mesmo formato para emitente e destinatário:
+    // "BAIRRO - CEP, LOGRADOURO, N° 0" e, na linha seguinte, "Município - UF Fone: 0"
+    async function addEndereco(page: any, pessoa: any, x: number, y: number, maxWidth: number) {
+        const linha1 = juntar(", ", juntar(" - ", pessoa?.xBairro, pessoa?.CEP), pessoa?.xLgr, pessoa?.nro && `N° ${pessoa.nro}`);
+        const linha2 = juntar(" ", juntar(" - ", pessoa?.xMun, pessoa?.UF), pessoa?.fone && `Fone: ${pessoa.fone}`);
+        // Endereço longo: reduz a fonte até caber em 2 linhas (mínimo 6pt)
+        let size = 9, n = 0;
+        if (linha1) {
+            while ((n = await addTXT({ page, size, text: linha1, x, y, maxWidth, align: "center", cacl: true })) > 2 && size > 6) size--;
+            addTXT({ page, size, text: linha1, x, y, maxWidth, align: "center" });
+        }
+        if (linha2) addTXT({ page, size: 9, text: linha2, x, y: y + Math.max(n - 1, 0) * size * 0.9 + 10, maxWidth, align: "center" });
     }
 
     // ----------------- FIM FUNÇÕES -----------------------
@@ -242,35 +279,34 @@ const DAV55 = async (data: { xml: XmlData, logo?: any | null, imgDemo?: string |
         addTXT({ page, text: "IDENTIFICAÇÃO DO DESTINATARIO", x: PDF.width * 0.6, y: PDF.mtBlock + 2, maxWidth: PDF.width * 0.4, align: "center" });
 
         let mt = 0;
-        if (typeof logo !== "undefined") {
+        if (logo) {
             await addIMG({ page, img: logo, x: PDF.width * 0.18, y: PDF.mtBlock + 14, h: 37, w: 37 });
             mt += 12;
         }
 
         //Redimencionar nome.
         let sizeNome = 12;
-        while (await addTXT({ page, size: sizeNome, text: `${xml.tagEmit?.xNome}`, x: 1, y: PDF.mtBlock + 35 + mt, maxWidth: PDF.width * 0.4, align: "center", fontStyle: "negrito", cacl: true }) >= 2) {
+        while (await addTXT({ page, size: sizeNome, text: xml.tagEmit?.xNome || "", x: 1, y: PDF.mtBlock + 35 + mt, maxWidth: PDF.width * 0.4, align: "center", fontStyle: "negrito", cacl: true }) >= 2) {
             sizeNome--;
         }
-        addTXT({ page, size: sizeNome, text: `${xml.tagEmit?.xNome}`, x: 1, y: PDF.mtBlock + 35 + mt, maxWidth: PDF.width * 0.4, align: "center", fontStyle: "negrito" });
+        addTXT({ page, size: sizeNome, text: xml.tagEmit?.xNome || "", x: 1, y: PDF.mtBlock + 35 + mt, maxWidth: PDF.width * 0.4, align: "center", fontStyle: "negrito" });
 
 
-        addTXT({ page, size: 9, text: `CNPJ/CPF ${embCNPJCPF(xml.tagEmit?.CPF || xml.tagEmit?.CNPJ)}`, x: 0, y: PDF.mtBlock + 46 + mt, maxWidth: PDF.width * 0.42, align: "center" });
-        addTXT({ page, size: 9, text: `${xml.tagEmit?.xBairro || ""} - ${xml.tagEmit?.CEP || ""}, ${xml.tagEmit?.xLgr || ""}, N°${xml.tagEmit?.nro || ""}`, x: 0, y: PDF.mtBlock + 55 + mt, maxWidth: PDF.width * 0.42, align: "center" });
-        addTXT({ page, size: 9, text: `${xml.tagEmit?.xMun || ""} - ${xml.tagEmit?.UF || ""} Fone: ${xml.tagEmit?.fone || ""}`, x: 0, y: PDF.mtBlock + 65 + mt, maxWidth: PDF.width * 0.42, align: "center" });
+        addTXT({ page, size: 9, text: rotuloDocumento(xml.tagEmit), x: 0, y: PDF.mtBlock + 46 + mt, maxWidth: PDF.width * 0.42, align: "center" });
+        await addEndereco(page, xml.tagEmit, 0, PDF.mtBlock + 55 + mt, PDF.width * 0.42);
 
-        // ----- Destinatario
+        // ----- Destinatario (quadro de 0.57W até a borda, com margem interna)
+        const xDest = PDF.width * 0.57 + 4, wDest = PDF.width * 0.43 - 8;
         if (xml.tagDest) {
             sizeNome = 12;
-            while (await addTXT({ page, size: sizeNome, text: `${xml.tagDest?.xNome}`, x: PDF.width * 0.58, y: PDF.mtBlock + 35 + mt, maxWidth: PDF.width * 0.4, align: "center", fontStyle: "negrito", cacl: true }) >= 2) {
+            while (await addTXT({ page, size: sizeNome, text: xml.tagDest?.xNome || "", x: xDest, y: PDF.mtBlock + 35 + mt, maxWidth: wDest, align: "center", fontStyle: "negrito", cacl: true }) >= 2) {
                 sizeNome--;
             }
-            addTXT({ page, size: sizeNome, text: `${xml.tagDest?.xNome}`, x: PDF.width * 0.58, y: PDF.mtBlock + 35 + mt, maxWidth: PDF.width * 0.4, align: "center", fontStyle: "negrito" });
+            addTXT({ page, size: sizeNome, text: xml.tagDest?.xNome || "", x: xDest, y: PDF.mtBlock + 35 + mt, maxWidth: wDest, align: "center", fontStyle: "negrito" });
 
-            addTXT({ page, size: 9, text: `CNPJ/CPF ${embCNPJCPF(xml.tagDest?.CPF || xml.tagDest?.CNPJ)}`, x: PDF.width * 0.58, y: PDF.mtBlock + 46 + mt, maxWidth: PDF.width * 0.42, align: "center" });
+            addTXT({ page, size: 9, text: rotuloDocumento(xml.tagDest), x: xDest, y: PDF.mtBlock + 46 + mt, maxWidth: wDest, align: "center" });
 
-            addTXT({ page, size: 9, text: `${xml.tagDest?.xMun || ""} - ${xml.tagDest?.UF || ""}, ${xml.tagDest?.xBairro || ""} - ${xml.tagDest?.CEP || ""}, ${xml.tagDest?.xLgr || ""}, N°${xml.tagDest?.nro || ""}`, x: PDF.width * 0.58, y: PDF.mtBlock + 55 + mt, maxWidth: PDF.width * 0.42, align: "center" });
-            addTXT({ page, size: 9, text: ``, x: PDF.width * 0.6, y: PDF.mtBlock + 65 + mt, maxWidth: PDF.width * 0.42, align: "center" });
+            await addEndereco(page, xml.tagDest, xDest, PDF.mtBlock + 55 + mt, wDest);
         } else {
 
         }
@@ -297,46 +333,9 @@ const DAV55 = async (data: { xml: XmlData, logo?: any | null, imgDemo?: string |
         addTXT({ page, size: 10, text: xml.tagEmit.IEST || "", x: PDF.width * 0.6, y: PDF.mtBlock + 121, maxWidth: PDF.width * 0.05, align: "center", fontStyle: "negrito" });
 
         addTXT({ page, text: "CNPJ/CPF", x: PDF.width * 0.75, y: PDF.mtBlock + 112, maxWidth: PDF.width * 0.29 });
-        addTXT({ page, size: 10, text: embCNPJCPF(xml.tagEmit.CNPJ || xml.tagEmit.CPF), x: PDF.width * 0.845, y: PDF.mtBlock + 121, maxWidth: PDF.width * 0.05, align: "center", fontStyle: "negrito" });
+        addTXT({ page, size: 10, text: embCNPJCPF(xml.tagEmit?.CNPJ || xml.tagEmit?.CPF), x: PDF.width * 0.845, y: PDF.mtBlock + 121, maxWidth: PDF.width * 0.05, align: "center", fontStyle: "negrito" });
 
         PDF.mtBlock += 133;
-    }
-
-    async function barCode(): Promise<Buffer | string> {
-        if (PDF.barCode != null) return PDF.barCode;
-        const isNode = typeof window === 'undefined';
-        if (isNode) {
-            // --- NODE.JS ---
-            const { createCanvas } = await import('canvas');
-            const canvas = createCanvas(400, 100);
-            JsBarcode(canvas, xml.NFe.infNFe["@Id"], {
-                format: 'CODE128',
-                displayValue: false,
-                fontSize: 18,
-            });
-
-            PDF.barCode = canvas.toDataURL('image/png');
-            // Retorna base64 (imagem PNG)
-            return PDF.barCode;
-        } else {
-            // --- BROWSER ---
-            return new Promise((resolve, reject) => {
-                try {
-                    const canvas = document.createElement('canvas');
-                    JsBarcode(canvas, xml.NFe.infNFe["@Id"], {
-                        format: 'CODE128',
-                        displayValue: false,
-                        fontSize: 18,
-                    });
-
-
-                    PDF.barCode = canvas.toDataURL('image/png')
-                    resolve(PDF.barCode);
-                } catch (err) {
-                    reject(err);
-                }
-            });
-        }
     }
 
     async function bloco2(page = PDF.pages[(PDF.pages.length - 1)]) {
@@ -360,7 +359,7 @@ const DAV55 = async (data: { xml: XmlData, logo?: any | null, imgDemo?: string |
         addTXT({ page, size: 9, text: xml.NFe.infNFe.dest.CNPJ || xml.NFe.infNFe.dest.CPF, x: PDF.width * 0.51, y: PDF.mtBlock + 20, maxWidth: PDF.width * 0.42, align: "center", fontStyle: "negrito" });
 
         addTXT({ page, text: "DATA DA EMISSÃO", x: PDF.width * 0.83, y: PDF.mtBlock + 10, maxWidth: PDF.width * 0.4 });
-        addTXT({ page, size: 9, text: new Date(xml.tagIde.dhEmi).toLocaleDateString('pt-BR'), x: PDF.width * 0.83, y: PDF.mtBlock + 20, maxWidth: PDF.width * 0.42, align: "center", fontStyle: "negrito" });
+        addTXT({ page, size: 9, text: dataBR(xml.tagIde.dhEmi), x: PDF.width * 0.83, y: PDF.mtBlock + 20, maxWidth: PDF.width * 0.42, align: "center", fontStyle: "negrito" });
 
         addTXT({ page, text: "ENDEREÇO", x: 2, y: PDF.mtBlock + 31, maxWidth: PDF.width * 0.4 });
         addTXT({ page, size: 9, text: `${xml.NFe.infNFe.dest.enderDest.xLgr}, N° ${xml.NFe.infNFe.dest.enderDest.nro}`, x: 3, y: PDF.mtBlock + 40, maxWidth: PDF.width * 0.42, align: "left", fontStyle: "negrito" });
@@ -371,8 +370,8 @@ const DAV55 = async (data: { xml: XmlData, logo?: any | null, imgDemo?: string |
         addTXT({ page, text: "CEP", x: PDF.width * 0.67, y: PDF.mtBlock + 31, maxWidth: PDF.width * 0.4 });
         addTXT({ page, size: 9, text: xml.NFe.infNFe.dest.enderDest.CEP.replace(/^(\d{5})(\d{3})$/, "$1-$2"), x: PDF.width * 0.67, y: PDF.mtBlock + 40, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
 
-        addTXT({ page, text: "DATA DA SAÍDA/ENTRDA", x: PDF.width * 0.83, y: PDF.mtBlock + 31, maxWidth: PDF.width * 0.4 });
-        addTXT({ page, size: 9, text: new Date(xml.tagIde.dhEmi).toLocaleDateString('pt-BR'), x: PDF.width * 0.83, y: PDF.mtBlock + 40, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
+        addTXT({ page, text: "DATA DA SAÍDA/ENTRADA", x: PDF.width * 0.83, y: PDF.mtBlock + 31, maxWidth: PDF.width * 0.4 });
+        addTXT({ page, size: 9, text: dataBR(xml.tagIde.dhSaiEnt || xml.tagIde.dhEmi), x: PDF.width * 0.83, y: PDF.mtBlock + 40, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
 
         addTXT({ page, text: "MUNICIPIO", x: 2, y: PDF.mtBlock + 50, maxWidth: PDF.width * 0.4 });
         addTXT({ page, size: 9, text: xml.NFe.infNFe.dest.enderDest.xMun, x: 3, y: PDF.mtBlock + 60, maxWidth: PDF.width * 0.42, align: "left", fontStyle: "negrito" });
@@ -386,8 +385,8 @@ const DAV55 = async (data: { xml: XmlData, logo?: any | null, imgDemo?: string |
         addTXT({ page, text: "INSCRIÇÃO ESTADUAL", x: PDF.width * 0.67, y: PDF.mtBlock + 50, maxWidth: PDF.width * 0.4 });
         addTXT({ page, size: 9, text: xml.NFe.infNFe.dest.IE || "", x: PDF.width * 0.67, y: PDF.mtBlock + 60, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
 
-        addTXT({ page, text: "HORA DA SAÍDA/ENTRDA", x: PDF.width * 0.83, y: PDF.mtBlock + 50, maxWidth: PDF.width * 0.4 });
-        addTXT({ page, size: 9, text: new Date(xml.tagIde.dhEmi).toLocaleTimeString('pt-BR'), x: PDF.width * 0.83, y: PDF.mtBlock + 60, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
+        addTXT({ page, text: "HORA DA SAÍDA/ENTRADA", x: PDF.width * 0.83, y: PDF.mtBlock + 50, maxWidth: PDF.width * 0.4 });
+        addTXT({ page, size: 9, text: horaBR(xml.tagIde.dhSaiEnt || xml.tagIde.dhEmi), x: PDF.width * 0.83, y: PDF.mtBlock + 60, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
 
         PDF.mtBlock += 73;
     }
@@ -522,18 +521,22 @@ const DAV55 = async (data: { xml: XmlData, logo?: any | null, imgDemo?: string |
         addTXT({ page, text: "INFORMAÇÕES COMPLEMENTARES", x: 3, y: PDF.mtBlock + 8, maxWidth: PDF.width * 0.5, align: "left", fontStyle: "negrito" });
         addTXT({ page, text: "RESERVADO AO FISCO", x: PDF.width * 0.652, y: PDF.mtBlock + 8, maxWidth: PDF.width * 0.5, align: "left", fontStyle: "negrito" });
 
-        if (await addTXT({ page, text: xml.taginfAdic?.infAdFisco || "", x: 3, y: PDF.mtBlock + 14, maxWidth: PDF.width * 0.65, align: "left", cacl: true }) >= 5) {
-            addTXT({ page, text: xml.taginfAdic?.infAdFisco.slice(0, 400) + "..." || "", x: 3, y: PDF.mtBlock + 14, maxWidth: PDF.width * 0.65, align: "left" })
-        } else {
-            addTXT({ page, text: xml.taginfAdic?.infAdFisco || "", x: 3, y: PDF.mtBlock + 14, maxWidth: PDF.width * 0.65, align: "left" })
-        };
-
-        if (await addTXT({ page, text: xml.taginfAdic?.infCpl || "", x: PDF.width * 0.652, y: PDF.mtBlock + 14, maxWidth: PDF.width * 0.65, align: "left", cacl: true }) >= 5) {
-            addTXT({ page, text: xml.taginfAdic?.infCpl.slice(0, 200) + "..." || "", x: PDF.width * 0.652, y: PDF.mtBlock + 14, maxWidth: PDF.width * 0.65, align: "left" })
-        } else {
-            addTXT({ page, text: xml.taginfAdic?.infCpl || "", x: PDF.width * 0.652, y: PDF.mtBlock + 14, maxWidth: PDF.width * 0.65, align: "left" })
-        };
+        // Informações complementares à esquerda (65%) e reservado ao fisco à direita (35%)
+        await textoLimitado(page, xml.taginfAdic?.infCpl, 3, PDF.mtBlock + 15, PDF.width * 0.65 - 6, 4);
+        await textoLimitado(page, xml.taginfAdic?.infAdFisco, PDF.width * 0.65 + 3, PDF.mtBlock + 15, PDF.width * 0.35 - 6, 4);
         PDF.mtBlock += 40;
+    }
+
+    // Escreve o texto cortando com "..." se passar de maxLinhas
+    async function textoLimitado(page: any, texto: any, x: number, y: number, maxWidth: number, maxLinhas: number) {
+        let txt = String(texto ?? "").trim();
+        if (!txt) return;
+        const linhas = (s: string) => addTXT({ page, text: s, x, y, maxWidth, cacl: true });
+        if (await linhas(txt) > maxLinhas) {
+            while (txt.length > 0 && await linhas(txt + "...") > maxLinhas) txt = txt.slice(0, -1);
+            txt = txt.trimEnd() + "...";
+        }
+        await addTXT({ page, text: txt, x, y, maxWidth });
     }
 
     async function bloco8(page = PDF.pages[(PDF.pages.length - 1)]) {
@@ -543,7 +546,8 @@ const DAV55 = async (data: { xml: XmlData, logo?: any | null, imgDemo?: string |
         const textoEsquerda = `Impresso em ${dataFormatada} às ${horaFormatada}.`;
 
         addTXT({ page, text: textoEsquerda, x: 3, y: PDF.mtBlock + 8, maxWidth: PDF.width, align: "left" });
-        addTXT({ page, text: "Powered by @node-sped-pdf", x: 3, y: PDF.mtBlock + 8, maxWidth: PDF.width * 0.989, align: "right", fontStyle: "italic" });
+        if (data.creditos !== false)
+            addTXT({ page, text: "Powered by @node-sped-pdf", x: 3, y: PDF.mtBlock + 8, maxWidth: PDF.width * 0.989, align: "right", fontStyle: "italic" });
     }
 
 
@@ -556,96 +560,34 @@ const DAV55 = async (data: { xml: XmlData, logo?: any | null, imgDemo?: string |
         w,
     }: {
         page: any;
-        img: string;
+        img: FonteImagem;
         x: number;
         y: number;
         h: number;
         w: number;
     }) {
-        if (typeof img != undefined) {
-            if (img.includes('http') || img.includes("wwww"))
-                img = await fetch(img || "").then(response => response.blob()).then(blob => blob2base64(blob));
-
-            const bytes = Uint8Array.from(atob(img.split(',')[1]), c => c.charCodeAt(0));
-
-            // Detecta o tipo (png ou jpg?)
-            const isPng = img?.startsWith('data:image/png');
-
-            // Embed imagem
-            const image = isPng
-                ? await PDF.doc.embedPng(bytes)
-                : await PDF.doc.embedJpg(bytes);
-
-            await page.drawImage(image, {
-                x: x,
-                y: PDF.height - y - h, // Corrige porque pdf-lib desenha do canto inferior da imagem
-                width: w,
-                height: h,
-            });
-        }
-    }
-
-
-    async function blob2base64(blobOrBuffer: any): Promise<any> {
-        const isBrowser = typeof window !== 'undefined' && typeof window.FileReader !== 'undefined';
-        if (isBrowser) {
-            // Navegador
-            return new Promise((resolve, reject) => {
-                const reader = new FileReader();
-                reader.readAsDataURL(blobOrBuffer);
-                reader.onloadend = () => resolve(reader.result);
-                reader.onerror = reject;
-            });
-        } else {
-            // Node.js
-            try {
-                let buffer;
-
-                if (blobOrBuffer instanceof Blob) {
-                    const arrayBuffer = await blobOrBuffer.arrayBuffer();
-                    buffer = Buffer.from(arrayBuffer);
-                } else if (Buffer.isBuffer(blobOrBuffer)) {
-                    buffer = blobOrBuffer;
-                } else {
-                    buffer = Buffer.from(blobOrBuffer);
-                }
-                return buffer.toString('base64');
-            } catch (err) {
-                throw new Error(`Falha ao converter: ${err}`);
-            }
-        }
+        if (!img) return;
+        const image = await incorporarImagem(PDF.doc, img);
+        page.drawImage(image, {
+            x: x,
+            y: PDF.height - y - h, // Corrige porque pdf-lib desenha do canto inferior da imagem
+            width: w,
+            height: h,
+        });
     }
 
 
     async function blocoDEMO(page = PDF.pages[(PDF.pages.length - 1)]) {
-        imgDemo = await fetch(imgDemo || "").then(response => response.blob()).then(blob => blob2base64(blob));
-
-        // Decodifica Base64 e embeleza no PDF
-        const base64Data = imgDemo?.split(',')[1] as ""; // tira "data:image/png;base64," se tiver
-        const bytes = Uint8Array.from(atob(base64Data), c => c.charCodeAt(0));
-
-        // Detecta o tipo (png ou jpg?)
-        const isPng = imgDemo?.startsWith('data:image/png');
-
-        // Embed imagem
-        const image = isPng
-            ? await PDF.doc.embedPng(bytes)
-            : await PDF.doc.embedJpg(bytes);
-
-        page.drawImage(image, {
-            x: 0,
-            y: 0, // Corrige porque pdf-lib desenha do canto inferior da imagem
-            width: PDF.width,
-            height: PDF.height,
-        });
+        if (!imgDemo) return;
+        const image = await incorporarImagem(PDF.doc, imgDemo);
+        page.drawImage(image, { x: 0, y: 0, width: PDF.width, height: PDF.height });
     }
 
     // --------------------- FIM blocos ------------------------
 
-    return new Promise(async (resolve, reject) => {
-        await gerarBlocos();
-        resolve(await PDF.doc.save());
-    });
+    // Erros na geração rejeitam a promise (antes ficavam pendentes para sempre)
+    await gerarBlocos();
+    return await PDF.doc.save() as Uint8Array;
 }
 
 export { DAV55 }

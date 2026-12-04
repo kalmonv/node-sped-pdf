@@ -1,12 +1,26 @@
 import { PDFDocument, StandardFonts, rgb, PDFFont } from "pdf-lib"
 import { XMLParser } from "fast-xml-parser"
-import JsBarcode from "jsbarcode"
-import canvas from "canvas"
-import { isArray } from "util"
+import { drawCode128 } from "./barcode"
+import { incorporarImagem, fontePadrao, limparTexto, dataBR, horaBR, dataHoraBR, type FonteImagem } from "./comum"
 
 
 
-const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null, imgDemo?: string | null } = {}) => {
+export type DANFeOptions = {
+    /** XML da NF-e (nfeProc ou NFe). */
+    xml?: string;
+    /** XML de retorno da consulta de situação; detecta o cancelamento (evento 110111). */
+    consulta?: string;
+    /** Logo do emitente: URL (http/https), data URL, base64 ou bytes de uma imagem PNG/JPG. */
+    logo?: FonteImagem | null;
+    /** Imagem de marca d'água (ex.: "SEM VALOR FISCAL"), nos mesmos formatos da logo. */
+    imgDemo?: FonteImagem | null;
+    /** Exibe "Powered by @node-sped-pdf". Padrão: true. */
+    creditos?: boolean;
+    /** Imprime a marca de cancelada mesmo sem o XML de consulta. */
+    cancelada?: boolean;
+}
+
+const DANFe = async (data: DANFeOptions = {}): Promise<Uint8Array> => {
     const parser = new XMLParser({
         ignoreAttributes: false,
         attributeNamePrefix: "@",
@@ -47,14 +61,12 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
         width: number;
         height: number;
         mtBlock: number;
-        barCode: string | null;
     } = {
         doc: await PDFDocument.create(),
         pages: [],
         width: 0,
         height: 0,
         mtBlock: 0,
-        barCode: null
     }, isBrowser = typeof window !== 'undefined',
         xml = normalizarXML(parser.parse(data.xml || "")),
         consulta = typeof data.consulta != "undefined" ? parser.parse(data.consulta) : {},
@@ -69,6 +81,12 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
     if (!xml?.NFe?.infNFe) {
         throw new Error("XML inválido para DANFe: não foi encontrada a tag NFe/infNFe.");
     }
+
+    // Destinatário é opcional no XML: usar objetos vazios evita erro ao acessar os campos
+    const dest = xml.NFe.infNFe.dest || {};
+    const enderDest = dest.enderDest || {};
+    // O normalizarXML move o conteúdo de protNFe para a raiz, então infProt pode estar em qualquer um dos dois
+    const infProt = xml.protNFe?.infProt || xml.infProt || null;
 
     //Configuração do PDF
     PDF.pages.push(PDF.doc.addPage());
@@ -147,13 +165,13 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
 
         switch (fontStyle) {
             case 'negrito':
-                font = await PDF.doc.embedFont(StandardFonts.TimesRomanBold);
+                font = await fontePadrao(PDF.doc, StandardFonts.TimesRomanBold);
                 break;
             case 'italic':
-                font = await PDF.doc.embedFont(StandardFonts.TimesRomanItalic);
+                font = await fontePadrao(PDF.doc, StandardFonts.TimesRomanItalic);
                 break;
             default:
-                font = await PDF.doc.embedFont(StandardFonts.TimesRoman);
+                font = await fontePadrao(PDF.doc, StandardFonts.TimesRoman);
         }
 
         // Garante que maxWidth não ultrapasse a largura da página
@@ -188,6 +206,8 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
 
 
     function wrapText(text: string, maxWidth: number, font: PDFFont, fontSize: number): string[] {
+        // Caracteres fora do WinAnsi (ex.: emojis) viram "?" em vez de derrubar a geração
+        text = limparTexto(text, font);
         const words = text.split(' ');
         const lines: string[] = [];
         let line = '';
@@ -208,6 +228,16 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
             lines.push(line.trim());
         }
         return lines;
+    }
+
+    // Canhoto: nome do destinatário seguido do endereço ("NOME - RUA, Nº BAIRRO MUNICÍPIO-UF")
+    function textoDestinatarioCanhoto(): string {
+        const endereco = [
+            [enderDest.xLgr, enderDest.nro].filter(Boolean).join(", "),
+            enderDest.xBairro,
+            [enderDest.xMun, enderDest.UF].filter(Boolean).join("-"),
+        ].filter(Boolean).join(" ");
+        return [dest.xNome || "NÃO INFORMADO", endereco].filter(Boolean).join(" - ");
     }
 
     function embCNPJCPF(valor: string) {
@@ -249,6 +279,10 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
             fim = await bloco6();
         }
 
+        // Cancelada: informado pelo parâmetro ou detectado no XML de consulta (evento 110111)
+        const cancelada = data.cancelada === true ||
+            (consulta?.retConsSitNFe?.procEventoNFe || []).some((event: any) => event?.retEvento?.infEvento?.tpEvento == "110111");
+
         for (const [i, page] of PDF.pages.entries()) {
             addTXT({ page, size: 8, text: `Folha ${i + 1}/${PDF.pages.length}`, x: 235, y: (i == 0 ? 142 : 82), maxWidth: PDF.width * 0.19, align: "center", fontStyle: "italic" });
 
@@ -256,12 +290,8 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
                 addTXT({ page, size: 30, text: `NFe EMITIDA EM HOMOLOGAÇÃO SEM VALOR FISCAL`, x: 0, y: PDF.height * 0.5, maxWidth: PDF.width, align: "center", opacity: 0.5, fontStyle: "negrito" });
             }
 
-            if (typeof consulta?.retConsSitNFe?.procEventoNFe != "undefined") {
-                for (const event of consulta.retConsSitNFe.procEventoNFe) {
-                    if (event.retEvento.infEvento.tpEvento == "110111") {
-                        addTXT({ page, size: 50, text: `CANCELADA`, x: 0, y: PDF.height * 0.60, maxWidth: PDF.width, align: "center", fontStyle: "negrito" });
-                    }
-                }
+            if (cancelada) {
+                addTXT({ page, size: 50, text: `CANCELADA`, x: 0, y: PDF.height * 0.60, maxWidth: PDF.width, align: "center", fontStyle: "negrito" });
             }
         }
     }
@@ -275,7 +305,7 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
         addRet(page, 0, PDF.mtBlock + 25, PDF.width * 0.8, 25);
         addRet(page, PDF.width * 0.17, PDF.mtBlock + 25, PDF.width * 0.63, 25);
 
-        addTXT({ page, text: `RECEBEMOS DE ${xml.NFe.infNFe.emit.xNome} OS PRODUTOS E/OU SERVIÇOS CONSTANTES DA NOTA FISCAL ELETRÔNICA INDICADA ABAIXO. EMISSÃO: ${new Date(xml.NFe.infNFe.ide.dhEmi).toLocaleDateString('pt-BR')} VALOR TOTAL: ${parseFloat(xml.NFe.infNFe.total.ICMSTot.vNF).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })} DESTINATÁRIO: NF-E EMITIDA EM AMBIENTE DE HOMOLOGACAO - SEM VALOR FISCAL - ${xml.NFe.infNFe.dest.enderDest.xLgr}, ${xml.NFe.infNFe.dest.enderDest.nro} ${xml.NFe.infNFe.dest.enderDest.xBairro} ${xml.NFe.infNFe.dest.enderDest.xMun}-${xml.NFe.infNFe.dest.enderDest.UF}`, x: 2, y: PDF.mtBlock + 2, maxWidth: PDF.width * 0.78 });
+        addTXT({ page, text: `RECEBEMOS DE ${xml.NFe.infNFe.emit.xNome} OS PRODUTOS E/OU SERVIÇOS CONSTANTES DA NOTA FISCAL ELETRÔNICA INDICADA ABAIXO. EMISSÃO: ${dataBR(xml.NFe.infNFe.ide.dhEmi)} VALOR TOTAL: ${parseFloat(xml.NFe.infNFe.total.ICMSTot.vNF).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })} DESTINATÁRIO: ${textoDestinatarioCanhoto()}`, x: 2, y: PDF.mtBlock + 2, maxWidth: PDF.width * 0.78 });
         addTXT({ page, text: "DATA DE RECEBIMENTO", x: 2, y: PDF.mtBlock + 25, maxWidth: PDF.width * 0.78 });
         addTXT({ page, text: "ASSINATURA DO RECEBEDOR", x: PDF.width * 0.173, y: PDF.mtBlock + 25, maxWidth: PDF.width });
         addTXT({ page, size: 18, text: "NFe", x: PDF.width * 0.8, y: PDF.mtBlock, maxWidth: PDF.width * 0.8, align: "center", fontStyle: "negrito" });
@@ -304,7 +334,7 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
         addTXT({ page, text: "IDENTIFICAÇÃO DO EMITENTE", x: 0, y: PDF.mtBlock + 2, maxWidth: PDF.width * 0.4, align: "center" });
 
         let mt = 0;
-        if (typeof logo !== "undefined") {
+        if (logo) {
             await addIMG({ page, img: logo, x: PDF.width * 0.18, y: PDF.mtBlock + 14, h: 37, w: 37 });
             mt += 12;
         }
@@ -328,7 +358,7 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
         addTXT({ page, size: 10, text: `Nº. ${xml.NFe.infNFe.ide.nNF.padStart(9, '0')}`, x: PDF.width * 0.4, y: PDF.mtBlock + 63, maxWidth: PDF.width * 0.19, align: "center", fontStyle: "negrito" });
         addTXT({ page, size: 10, text: `Série ${xml.NFe.infNFe.ide.serie.padStart(3, '0')}`, x: PDF.width * 0.398, y: PDF.mtBlock + 72, maxWidth: PDF.width * 0.19, align: "center", fontStyle: "negrito" });
 
-        await addIMG({ page, img: await barCode() as string, x: PDF.width * 0.595, y: PDF.mtBlock + 6, w: PDF.width * 0.39, h: 44 });
+        drawCode128(page, xml.NFe.infNFe["@Id"], PDF.width * 0.595, PDF.mtBlock + 6, PDF.width * 0.39, 44);
 
         addTXT({ page, text: "CHAVE DE ACESSO", x: PDF.width * 0.575, y: PDF.mtBlock + 47, maxWidth: PDF.width * 0.19 });
         addTXT({ page, size: 8, text: xml.NFe.infNFe["@Id"].replace("NFe", "").replace(/(\d{4})(?=\d)/g, "$1 "), x: PDF.width * 0.595, y: PDF.mtBlock + 58, maxWidth: PDF.width * 0.39, align: "center", fontStyle: "negrito" });
@@ -336,7 +366,7 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
         addTXT({ page, size: 8, text: " www.nfe.fazenda.gov.br/portal ou no site da Sefaz Autorizadora", x: PDF.width * 0.595, y: PDF.mtBlock + 81, maxWidth: PDF.width * 0.39, align: "center" });
 
         addTXT({ page, text: "PROTOCOLO DE AUTORIZAÇÃO DE USO", x: PDF.width * 0.575, y: PDF.mtBlock + 92, maxWidth: PDF.width * 0.29 });
-        addTXT({ page, size: 10, text: `${xml.protNFe?.infProt?.nProt || ""} - ${xml.protNFe?.infProt?.dhRecbto ? new Date(xml.protNFe.infProt.dhRecbto).toLocaleString('pt-BR') : ""}`, x: PDF.width * 0.595, y: PDF.mtBlock + 101, maxWidth: PDF.width * 0.39, align: "center", fontStyle: "negrito" });
+        addTXT({ page, size: 10, text: infProt?.nProt ? `${infProt.nProt} - ${dataHoraBR(infProt.dhRecbto)}` : "", x: PDF.width * 0.595, y: PDF.mtBlock + 101, maxWidth: PDF.width * 0.39, align: "center", fontStyle: "negrito" });
 
         addTXT({ page, text: "NATUREZA DA OPERAÇÃO", x: 3, y: PDF.mtBlock + 92, maxWidth: PDF.width * 0.29 });
         addTXT({ page, size: 10, text: xml.NFe.infNFe.ide.natOp, x: 3, y: PDF.mtBlock + 101, maxWidth: PDF.width * 0.58, align: "center", fontStyle: "negrito" });
@@ -356,43 +386,6 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
         PDF.mtBlock += 133;
     }
 
-    async function barCode(): Promise<Buffer | string> {
-        if (PDF.barCode != null) return PDF.barCode;
-        const isNode = typeof window === 'undefined';
-        if (isNode) {
-            // --- NODE.JS ---
-            const { createCanvas } = await import('canvas');
-            const canvas = createCanvas(400, 100);
-            JsBarcode(canvas, xml.NFe.infNFe["@Id"], {
-                format: 'CODE128',
-                displayValue: false,
-                fontSize: 18,
-            });
-
-            PDF.barCode = canvas.toDataURL('image/png');
-            // Retorna base64 (imagem PNG)
-            return PDF.barCode;
-        } else {
-            // --- BROWSER ---
-            return new Promise((resolve, reject) => {
-                try {
-                    const canvas = document.createElement('canvas');
-                    JsBarcode(canvas, xml.NFe.infNFe["@Id"], {
-                        format: 'CODE128',
-                        displayValue: false,
-                        fontSize: 18,
-                    });
-
-
-                    PDF.barCode = canvas.toDataURL('image/png')
-                    resolve(PDF.barCode);
-                } catch (err) {
-                    reject(err);
-                }
-            });
-        }
-    }
-
     async function bloco2(page = PDF.pages[(PDF.pages.length - 1)]) {
         addRet(page, 0, PDF.mtBlock + 10, PDF.width * 0.603, 20);
         addRet(page, PDF.width * 0.603, PDF.mtBlock + 10, PDF.width * 0.222, 20);
@@ -408,40 +401,40 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
         addTXT({ page, text: "DESTINATÁRIO / REMETENTE", x: 3, y: PDF.mtBlock + 2, maxWidth: PDF.width * 0.4, fontStyle: "negrito" });
 
         addTXT({ page, text: "NOME / RAZÃO SOCIAL", x: 3, y: PDF.mtBlock + 10, maxWidth: PDF.width * 0.4 });
-        addTXT({ page, size: 9, text: xml.NFe.infNFe.dest.xNome, x: 3, y: PDF.mtBlock + 20, maxWidth: PDF.width * 0.58, fontStyle: "negrito" });
+        addTXT({ page, size: 9, text: dest.xNome, x: 3, y: PDF.mtBlock + 20, maxWidth: PDF.width * 0.58, fontStyle: "negrito" });
 
         addTXT({ page, text: "CNPJ/CPF", x: PDF.width * 0.61, y: PDF.mtBlock + 10, maxWidth: PDF.width * 0.4 });
-        addTXT({ page, size: 9, text: embCNPJCPF(xml.NFe.infNFe.dest?.CNPJ || xml.NFe.infNFe.dest?.CPF || ""), x: PDF.width * 0.51, y: PDF.mtBlock + 20, maxWidth: PDF.width * 0.42, align: "center", fontStyle: "negrito" });
+        addTXT({ page, size: 9, text: embCNPJCPF(dest.CNPJ || dest.CPF || ""), x: PDF.width * 0.51, y: PDF.mtBlock + 20, maxWidth: PDF.width * 0.42, align: "center", fontStyle: "negrito" });
 
         addTXT({ page, text: "DATA DA EMISSÃO", x: PDF.width * 0.83, y: PDF.mtBlock + 10, maxWidth: PDF.width * 0.4 });
-        addTXT({ page, size: 9, text: new Date(xml.NFe.infNFe.ide.dhEmi).toLocaleDateString('pt-BR'), x: PDF.width * 0.83, y: PDF.mtBlock + 20, maxWidth: PDF.width * 0.42, align: "center", fontStyle: "negrito" });
+        addTXT({ page, size: 9, text: dataBR(xml.NFe.infNFe.ide.dhEmi), x: PDF.width * 0.83, y: PDF.mtBlock + 20, maxWidth: PDF.width * 0.42, align: "center", fontStyle: "negrito" });
 
         addTXT({ page, text: "ENDEREÇO", x: 2, y: PDF.mtBlock + 31, maxWidth: PDF.width * 0.4 });
-        addTXT({ page, size: 9, text: `${xml.NFe.infNFe.dest.enderDest.xLgr}, N° ${xml.NFe.infNFe.dest.enderDest.nro}`, x: 3, y: PDF.mtBlock + 40, maxWidth: PDF.width * 0.42, align: "left", fontStyle: "negrito" });
+        addTXT({ page, size: 9, text: [enderDest.xLgr, enderDest.nro ? `N° ${enderDest.nro}` : ""].filter(Boolean).join(", "), x: 3, y: PDF.mtBlock + 40, maxWidth: PDF.width * 0.42, align: "left", fontStyle: "negrito" });
 
         addTXT({ page, text: "BAIRRO/DISTRITO", x: PDF.width * 0.47, y: PDF.mtBlock + 31, maxWidth: PDF.width * 0.4 });
-        addTXT({ page, size: 9, text: xml.NFe.infNFe.dest.enderDest?.xBairro || "", x: PDF.width * 0.47, y: PDF.mtBlock + 40, maxWidth: PDF.width * 0.21, align: "center", fontStyle: "negrito" });
+        addTXT({ page, size: 9, text: enderDest.xBairro || "", x: PDF.width * 0.47, y: PDF.mtBlock + 40, maxWidth: PDF.width * 0.21, align: "center", fontStyle: "negrito" });
 
         addTXT({ page, text: "CEP", x: PDF.width * 0.67, y: PDF.mtBlock + 31, maxWidth: PDF.width * 0.4 });
-        addTXT({ page, size: 9, text: (xml.NFe.infNFe?.dest?.enderDest?.CEP || "").replace(/^(\d{5})(\d{3})$/, "$1-$2"), x: PDF.width * 0.67, y: PDF.mtBlock + 40, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
+        addTXT({ page, size: 9, text: (enderDest.CEP || "").replace(/^(\d{5})(\d{3})$/, "$1-$2"), x: PDF.width * 0.67, y: PDF.mtBlock + 40, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
 
-        addTXT({ page, text: "DATA DA SAÍDA/ENTRDA", x: PDF.width * 0.83, y: PDF.mtBlock + 31, maxWidth: PDF.width * 0.4 });
-        addTXT({ page, size: 9, text: new Date(xml.NFe.infNFe.ide.dhEmi).toLocaleDateString('pt-BR'), x: PDF.width * 0.83, y: PDF.mtBlock + 40, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
+        addTXT({ page, text: "DATA DA SAÍDA/ENTRADA", x: PDF.width * 0.83, y: PDF.mtBlock + 31, maxWidth: PDF.width * 0.4 });
+        addTXT({ page, size: 9, text: dataBR(xml.NFe.infNFe.ide.dhSaiEnt), x: PDF.width * 0.83, y: PDF.mtBlock + 40, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
 
         addTXT({ page, text: "MUNICIPIO", x: 2, y: PDF.mtBlock + 50, maxWidth: PDF.width * 0.4 });
-        addTXT({ page, size: 9, text: xml.NFe.infNFe.dest?.enderDest?.xMun || "", x: 3, y: PDF.mtBlock + 60, maxWidth: PDF.width * 0.42, align: "left", fontStyle: "negrito" });
+        addTXT({ page, size: 9, text: enderDest.xMun || "", x: 3, y: PDF.mtBlock + 60, maxWidth: PDF.width * 0.42, align: "left", fontStyle: "negrito" });
 
         addTXT({ page, text: "UF", x: PDF.width * 0.47, y: PDF.mtBlock + 50, maxWidth: PDF.width * 0.4 });
-        addTXT({ page, size: 9, text: xml.NFe.infNFe.dest.enderDest?.UF || "", x: PDF.width * 0.473, y: PDF.mtBlock + 60, maxWidth: PDF.width * 0.21, align: "left", fontStyle: "negrito" });
+        addTXT({ page, size: 9, text: enderDest.UF || "", x: PDF.width * 0.473, y: PDF.mtBlock + 60, maxWidth: PDF.width * 0.21, align: "left", fontStyle: "negrito" });
 
         addTXT({ page, text: "FONE/FAX", x: PDF.width * 0.505, y: PDF.mtBlock + 50, maxWidth: PDF.width * 0.4 });
-        addTXT({ page, size: 9, text: xml.NFe.infNFe.dest.enderDest?.fone || "", x: PDF.width * 0.505, y: PDF.mtBlock + 60, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
+        addTXT({ page, size: 9, text: enderDest.fone || "", x: PDF.width * 0.505, y: PDF.mtBlock + 60, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
 
         addTXT({ page, text: "INSCRIÇÃO ESTADUAL", x: PDF.width * 0.67, y: PDF.mtBlock + 50, maxWidth: PDF.width * 0.4 });
-        addTXT({ page, size: 9, text: xml.NFe.infNFe.dest.IE || "", x: PDF.width * 0.67, y: PDF.mtBlock + 60, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
+        addTXT({ page, size: 9, text: dest.IE || "", x: PDF.width * 0.67, y: PDF.mtBlock + 60, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
 
-        addTXT({ page, text: "HORA DA SAÍDA/ENTRDA", x: PDF.width * 0.83, y: PDF.mtBlock + 50, maxWidth: PDF.width * 0.4 });
-        addTXT({ page, size: 9, text: new Date(xml.NFe.infNFe.ide.dhEmi).toLocaleTimeString('pt-BR'), x: PDF.width * 0.83, y: PDF.mtBlock + 60, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
+        addTXT({ page, text: "HORA DA SAÍDA/ENTRADA", x: PDF.width * 0.83, y: PDF.mtBlock + 50, maxWidth: PDF.width * 0.4 });
+        addTXT({ page, size: 9, text: horaBR(xml.NFe.infNFe.ide.dhSaiEnt), x: PDF.width * 0.83, y: PDF.mtBlock + 60, maxWidth: PDF.width * 0.17, align: "center", fontStyle: "negrito" });
 
         PDF.mtBlock += 72;
     }
@@ -457,7 +450,6 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
                 IndexX += 0.25;
             } else {
                 const cobrDup = Array.isArray(xml.NFe.infNFe.cobr.dup) ? xml.NFe.infNFe.cobr.dup : [xml.NFe.infNFe.cobr.dup];
-                console.log(cobrDup)
                 for (const [index, dup] of cobrDup.entries()) {
                     addRet(page, PDF.width * IndexX, PDF.mtBlock + 8 + (contL * 22), PDF.width * 0.1428, 20);
 
@@ -467,7 +459,7 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
 
                     //Vencimento
                     addTXT({ page, text: "Venc.", x: (PDF.width * IndexX) + 1, y: PDF.mtBlock + 14 + (contL * 22), maxWidth: PDF.width * 0.1458 });
-                    addTXT({ page, text: new Date(dup.dVenc).toLocaleDateString('pt-BR'), x: (PDF.width * IndexX) + 1, y: PDF.mtBlock + 14 + (contL * 22), maxWidth: PDF.width * 0.1458, align: "right", fontStyle: "negrito" });
+                    addTXT({ page, text: dataBR(dup.dVenc), x: (PDF.width * IndexX) + 1, y: PDF.mtBlock + 14 + (contL * 22), maxWidth: PDF.width * 0.1458, align: "right", fontStyle: "negrito" });
 
                     //Vencimento
                     addTXT({ page, text: "Valor", x: (PDF.width * IndexX) + 1, y: PDF.mtBlock + 20 + (contL * 22), maxWidth: PDF.width * 0.1458 });
@@ -755,7 +747,8 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
         const textoEsquerda = `Impresso em ${dataFormatada} às ${horaFormatada}. ${xml.NFe.infNFe?.infRespTec?.xContato || ""}`;
 
         addTXT({ page, text: textoEsquerda, x: 3, y: PDF.mtBlock + 8, maxWidth: PDF.width, align: "left" });
-        addTXT({ page, text: "Powered by @node-sped-pdf", x: 3, y: PDF.mtBlock + 8, maxWidth: PDF.width * 0.985, align: "right", fontStyle: "italic" });
+        if (data.creditos !== false)
+            addTXT({ page, text: "Powered by @node-sped-pdf", x: 3, y: PDF.mtBlock + 8, maxWidth: PDF.width * 0.985, align: "right", fontStyle: "italic" });
     }
 
 
@@ -768,96 +761,34 @@ const DANFe = async (data: { xml?: string, consulta?: string, logo?: any | null,
         w,
     }: {
         page: any;
-        img: string;
+        img: FonteImagem;
         x: number;
         y: number;
         h: number;
         w: number;
     }) {
-        if (typeof img != undefined) {
-            if (img.includes('http') || img.includes("wwww"))
-                img = await fetch(img || "").then(response => response.blob()).then(blob => blob2base64(blob));
-
-            const bytes = Uint8Array.from(atob(img.split(',')[1]), c => c.charCodeAt(0));
-
-            // Detecta o tipo (png ou jpg?)
-            const isPng = img?.startsWith('data:image/png');
-
-            // Embed imagem
-            const image = isPng
-                ? await PDF.doc.embedPng(bytes)
-                : await PDF.doc.embedJpg(bytes);
-
-            await page.drawImage(image, {
-                x: x,
-                y: PDF.height - y - h, // Corrige porque pdf-lib desenha do canto inferior da imagem
-                width: w,
-                height: h,
-            });
-        }
-    }
-
-
-    async function blob2base64(blobOrBuffer: any): Promise<any> {
-        const isBrowser = typeof window !== 'undefined' && typeof window.FileReader !== 'undefined';
-        if (isBrowser) {
-            // Navegador
-            return new Promise((resolve, reject) => {
-                const reader = new FileReader();
-                reader.readAsDataURL(blobOrBuffer);
-                reader.onloadend = () => resolve(reader.result);
-                reader.onerror = reject;
-            });
-        } else {
-            // Node.js
-            try {
-                let buffer;
-
-                if (blobOrBuffer instanceof Blob) {
-                    const arrayBuffer = await blobOrBuffer.arrayBuffer();
-                    buffer = Buffer.from(arrayBuffer);
-                } else if (Buffer.isBuffer(blobOrBuffer)) {
-                    buffer = blobOrBuffer;
-                } else {
-                    buffer = Buffer.from(blobOrBuffer);
-                }
-                return buffer.toString('base64');
-            } catch (err) {
-                throw new Error(`Falha ao converter: ${err}`);
-            }
-        }
+        if (!img) return;
+        const image = await incorporarImagem(PDF.doc, img);
+        page.drawImage(image, {
+            x: x,
+            y: PDF.height - y - h, // Corrige porque pdf-lib desenha do canto inferior da imagem
+            width: w,
+            height: h,
+        });
     }
 
 
     async function blocoDEMO(page = PDF.pages[(PDF.pages.length - 1)]) {
-        imgDemo = await fetch(imgDemo || "").then(response => response.blob()).then(blob => blob2base64(blob));
-
-        // Decodifica Base64 e embeleza no PDF
-        const base64Data = imgDemo?.split(',')[1] as ""; // tira "data:image/png;base64," se tiver
-        const bytes = Uint8Array.from(atob(base64Data), c => c.charCodeAt(0));
-
-        // Detecta o tipo (png ou jpg?)
-        const isPng = imgDemo?.startsWith('data:image/png');
-
-        // Embed imagem
-        const image = isPng
-            ? await PDF.doc.embedPng(bytes)
-            : await PDF.doc.embedJpg(bytes);
-
-        page.drawImage(image, {
-            x: 0,
-            y: 0, // Corrige porque pdf-lib desenha do canto inferior da imagem
-            width: PDF.width,
-            height: PDF.height,
-        });
+        if (!imgDemo) return;
+        const image = await incorporarImagem(PDF.doc, imgDemo);
+        page.drawImage(image, { x: 0, y: 0, width: PDF.width, height: PDF.height });
     }
 
     // --------------------- FIM blocos ------------------------
 
-    return new Promise(async (resolve, reject) => {
-        await gerarBlocos();
-        resolve(await PDF.doc.save());
-    });
+    // Erros na geração rejeitam a promise (antes ficavam pendentes para sempre)
+    await gerarBlocos();
+    return await PDF.doc.save() as Uint8Array;
 }
 
 export { DANFe }

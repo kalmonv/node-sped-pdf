@@ -1,11 +1,29 @@
-import { PDFDocument, StandardFonts, rgb, PDFFont } from "pdf-lib"
+import { PDFDocument, StandardFonts, rgb, degrees, PDFFont } from "pdf-lib"
 import { XMLParser } from "fast-xml-parser"
-import qrcode from 'qrcode';
+import { drawQRCode } from "./qrCode"
+import { incorporarImagem, fontePadrao, limparTexto, dataHoraBR, type FonteImagem } from "./comum"
 
 
 
 
-const DANFCe = async (data: { xml?: string, xmlRes?: Record<string, any> | null, logo?: any | null, imgDemo?: string | null, extras?: Array<string> } = {}) => {
+export type DANFCeOptions = {
+    /** XML da NFC-e (nfeProc ou NFe). */
+    xml?: string;
+    /** Logo do emitente: URL (http/https), data URL, base64 ou bytes de uma imagem PNG/JPG. */
+    logo?: FonteImagem | null;
+    /** Imagem de marca d'água (ex.: "SEM VALOR FISCAL"), nos mesmos formatos da logo. */
+    imgDemo?: FonteImagem | null;
+    /** Linhas extras; reservam espaço no fim do cupom. */
+    extras?: string[];
+    /** Exibe "Powered by @node-sped-pdf". Padrão: true. */
+    creditos?: boolean;
+    /** Imprime a marca de cancelada mesmo sem o XML de consulta. */
+    cancelada?: boolean;
+    /** XML de retorno da consulta de situação; detecta o cancelamento (eventos 110111 e 110112). */
+    consulta?: string;
+}
+
+const DANFCe = async (data: DANFCeOptions = {}): Promise<Uint8Array> => {
     const parser = new XMLParser({
         ignoreAttributes: false,
         attributeNamePrefix: "@",
@@ -56,7 +74,6 @@ const DANFCe = async (data: { xml?: string, xmlRes?: Record<string, any> | null,
         barCode: null
     }, isBrowser = typeof window !== 'undefined',
         xml = normalizarXML(parser.parse(data.xml || "")),
-        xmlRes = data.xmlRes,
         logo = data.logo,
         imgDemo = data.imgDemo,
         extras = data.extras || [];
@@ -67,12 +84,14 @@ const DANFCe = async (data: { xml?: string, xmlRes?: Record<string, any> | null,
 
 
     //Configuração do PDF
-    PDF.pages.push(PDF.doc.addPage([230,
+    const LARGURA_CUPOM = 230;
+    PDF.pages.push(PDF.doc.addPage([LARGURA_CUPOM,
         await bloco0(null) +
         await bloco1(null) +
         await bloco2(null) +
         await bloco3(null) +
-        await bloco4(null)
+        await bloco4(null) +
+        await blocoCreditos(null)
     ]));
     PDF.width = (PDF.pages[0]).getWidth();
     PDF.height = (PDF.pages[0]).getHeight();
@@ -147,13 +166,13 @@ const DANFCe = async (data: { xml?: string, xmlRes?: Record<string, any> | null,
 
         switch (fontStyle) {
             case 'negrito':
-                font = await PDF.doc.embedFont(StandardFonts.TimesRomanBold);
+                font = await fontePadrao(PDF.doc, StandardFonts.TimesRomanBold);
                 break;
             case 'italic':
-                font = await PDF.doc.embedFont(StandardFonts.TimesRomanItalic);
+                font = await fontePadrao(PDF.doc, StandardFonts.TimesRomanItalic);
                 break;
             default:
-                font = await PDF.doc.embedFont(StandardFonts.TimesRoman);
+                font = await fontePadrao(PDF.doc, StandardFonts.TimesRoman);
         }
 
         // Garante que maxWidth não ultrapasse a largura da página
@@ -187,6 +206,8 @@ const DANFCe = async (data: { xml?: string, xmlRes?: Record<string, any> | null,
 
 
     function wrapText(text: string, maxWidth: number, font: PDFFont, fontSize: number): string[] {
+        // Caracteres fora do WinAnsi (ex.: emojis) viram "?" em vez de derrubar a geração
+        text = limparTexto(text, font);
         const words = text.split(' ');
         const lines: string[] = [];
         let line = '';
@@ -209,6 +230,21 @@ const DANFCe = async (data: { xml?: string, xmlRes?: Record<string, any> | null,
         return lines;
     }
 
+    // "CPF: 000.000.000-00", "CNPJ: 00.000.000/0000-00", "ID ESTRANGEIRO: ..." ou "NÃO INFORMADO"
+    function documentoConsumidor(dest: any): string {
+        const d = (v: any) => String(v || "").replace(/\D/g, "");
+        if (dest?.CNPJ) return `CNPJ: ${d(dest.CNPJ).replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, "$1.$2.$3/$4-$5")}`;
+        if (dest?.CPF) return `CPF: ${d(dest.CPF).replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, "$1.$2.$3-$4")}`;
+        if (dest?.idEstrangeiro) return `ID ESTRANGEIRO: ${dest.idEstrangeiro}`;
+        return "NÃO INFORMADO";
+    }
+
+    function enderecoDestinatario(dest: any): string | null {
+        const e = dest?.enderDest;
+        if (!e) return null;
+        return `${e.xLgr || ""}, ${e.nro || "S/N"}, ${e.xBairro || ""}, ${e.xMun || ""}`.toUpperCase();
+    }
+
     // ----------------- FIM FUNÇÕES -----------------------
 
 
@@ -221,6 +257,40 @@ const DANFCe = async (data: { xml?: string, xmlRes?: Record<string, any> | null,
         await bloco2()
         await bloco3();
         await bloco4();
+        await blocoCreditos();
+        if (data.cancelada === true || consultaTemCancelamento(data.consulta)) await marcaCancelada();
+    }
+
+    // Procura, em qualquer nível do XML de consulta, um evento de cancelamento:
+    // 110111 (Cancelamento) ou 110112 (Cancelamento por substituição, exclusivo da NFC-e)
+    function consultaTemCancelamento(consultaXml?: string): boolean {
+        if (!consultaXml) return false;
+        const procurar = (o: any, nivel = 0): boolean => {
+            if (!o || typeof o !== "object" || nivel > 15) return false;
+            if (["110111", "110112"].includes(String(o?.infEvento?.tpEvento ?? ""))) return true;
+            return Object.values(o).some(v => procurar(v, nivel + 1));
+        };
+        return procurar(parser.parse(consultaXml));
+    }
+
+    // Marca d'água "CANCELADA" na diagonal, dimensionada para caber no cupom
+    async function marcaCancelada(page = PDF.pages[(PDF.pages.length - 1)]) {
+        const font = await fontePadrao(PDF.doc, StandardFonts.TimesRomanBold);
+        const texto = "CANCELADA";
+        const ang = Math.atan2(PDF.height, PDF.width);
+        const diagonal = Math.hypot(PDF.width, PDF.height);
+        const size = Math.min(60, (diagonal * 0.7) / font.widthOfTextAtSize(texto, 1));
+        const w = font.widthOfTextAtSize(texto, size);
+        const cx = PDF.width / 2, cy = PDF.height / 2;
+        page.drawText(texto, {
+            x: cx - (w / 2) * Math.cos(ang) + size * 0.35 * Math.sin(ang),
+            y: cy - (w / 2) * Math.sin(ang) - size * 0.35 * Math.cos(ang),
+            size,
+            font,
+            color: rgb(0.5, 0.5, 0.5),
+            opacity: 0.5,
+            rotate: degrees((ang * 180) / Math.PI),
+        });
     }
 
 
@@ -230,7 +300,7 @@ const DANFCe = async (data: { xml?: string, xmlRes?: Record<string, any> | null,
 
         let me = 0;
 
-        if (typeof logo !== "undefined") {
+        if (logo) {
             await addIMG({ page, img: logo, x: 3, y: PDF.mtBlock + 3, h: 60, w: 60 });
             me += 62;
         }
@@ -320,7 +390,7 @@ const DANFCe = async (data: { xml?: string, xmlRes?: Record<string, any> | null,
                 const wrappedLines = wrapText(
                     text,
                     230 * 0.42,
-                    await PDF.doc.embedFont(StandardFonts.TimesRoman),
+                    await fontePadrao(PDF.doc, StandardFonts.TimesRoman),
                     7
                 );
                 lIndex += wrappedLines.length;
@@ -447,61 +517,68 @@ const DANFCe = async (data: { xml?: string, xmlRes?: Record<string, any> | null,
 
     async function bloco3(page = PDF.pages[(PDF.pages.length - 1)]) {
         if (!page) {
-            let marg = 0;
+            // Reserva 7pt por linha do nome e do endereço do destinatário (podem quebrar em mais de uma linha)
             const dest = xml?.NFe?.infNFe.dest || {};
-            if (Object.keys(dest).length > 0) { //Tem destinatario?
-                marg += 7;
-                if (typeof dest.enderDest != null) {
-                    marg += 7;
-                }
-            }
-            return 195 + marg;
+            const fonte = await fontePadrao(PDF.doc, StandardFonts.TimesRomanBold);
+            const linhas = (t: string | null) => t ? wrapText(t, LARGURA_CUPOM, fonte, 7).length : 0;
+            return 195 + 7 * (linhas(dest.xNome || null) + linhas(enderecoDestinatario(dest)));
         };
 
         const infNFe = xml?.NFe?.infNFe || {};
         const supl = xml?.NFe?.infNFeSupl || {};
         const ide = infNFe.ide || {};
         const dest = infNFe.dest || {};
-        const dhEmi = ide.dhEmi ? new Date(ide.dhEmi) : new Date();
-        const dataFormatada = dhEmi.toLocaleDateString("pt-BR");
-        const horaFormatada = dhEmi.toLocaleTimeString("pt-BR");
+        const dataHoraEmissao = dataHoraBR(ide.dhEmi);
 
         const chave = infNFe["@Id"]?.replace("NFe", "") || "00000000000000000000000000000000000000000000";
         const chaveFormatada = chave.replace(/(\d{4})(?=\d)/g, "$1 ").trim();
 
-        const protocolo = infNFe.procEmi === "0" ? "Protocolo não informado" : "Protocolo de Autorização 000000000000000";
-        const dataAut = `Data de Autorização ${dataFormatada} ${horaFormatada}`;
+        // Protocolo: o normalizarXML move o conteúdo de protNFe para a raiz, então infProt pode estar em qualquer um dos dois
+        const infProt = xml.protNFe?.infProt || xml.infProt || null;
+        let protocolo: string, dataAut: string;
+        if (infProt?.nProt) {
+            protocolo = `Protocolo de Autorização ${infProt.nProt}`;
+            dataAut = `Data de Autorização ${dataHoraBR(infProt.dhRecbto)}`;
+        } else if (String(ide.tpEmis) === "9") {
+            protocolo = "EMITIDA EM CONTINGÊNCIA";
+            dataAut = "Pendente de autorização";
+        } else {
+            protocolo = "Protocolo de Autorização não informado";
+            dataAut = "";
+        }
         const serie = ide.serie || "0";
         const nNF = ide.nNF || "0";
 
-        const cpf = dest?.CPF ? `CPF: ${dest.CPF}` : "NÃO INFORMADO";
+        const consumidor = documentoConsumidor(dest);
         const nomeDest = dest?.xNome || null;
-        const enderDest = dest?.enderDest || null;
-        const endereco = enderDest ? `${enderDest.xLgr || ""}, ${enderDest.nro || "S/N"}, ${enderDest.xBairro || ""}, ${enderDest.xMun || ""}`.toUpperCase() : null;
+        const endereco = enderecoDestinatario(dest);
 
-        const qrCode = supl.qrCode || 'http://www.sefaz.mt.gov.br/nfce/consultanfce';
+        // URL de consulta e QR Code vêm do XML (cada estado tem os seus)
+        const urlConsulta = supl.urlChave || "no site da SEFAZ autorizadora";
+        const qrCode = supl.qrCode || null;
 
         // Texto
         await addTXT({ page, text: `Consulte pela Chave de Acesso em`, x: 0, y: PDF.mtBlock, maxWidth: PDF.width, align: "center", fontStyle: "negrito" });
-        await addTXT({ page, text: `www.sefaz.mt.gov.br/nfce/consulta`, x: 0, y: PDF.mtBlock + 7, maxWidth: PDF.width, align: "center" });
+        await addTXT({ page, text: urlConsulta, x: 0, y: PDF.mtBlock + 7, maxWidth: PDF.width, align: "center" });
         await addTXT({ page, text: chaveFormatada, x: 0, y: PDF.mtBlock + 14, maxWidth: PDF.width, align: "center" });
 
-        await addTXT({ page, text: `CONSUMIDOR - ${cpf}`, x: 0, y: PDF.mtBlock + 21, maxWidth: PDF.width, align: "center", fontStyle: "negrito" });
+        await addTXT({ page, text: `CONSUMIDOR - ${consumidor}`, x: 0, y: PDF.mtBlock + 21, maxWidth: PDF.width, align: "center", fontStyle: "negrito" });
         PDF.mtBlock += 21;
 
+        // Nome e endereço logo abaixo da linha do consumidor; avança uma linha (7pt) por linha impressa
         if (nomeDest) {
-            await addTXT({ page, text: nomeDest, x: 0, y: PDF.mtBlock + 28, maxWidth: PDF.width, align: "center", fontStyle: "negrito" });
-            PDF.mtBlock += 7;
+            const n = await addTXT({ page, text: nomeDest, x: 0, y: PDF.mtBlock + 7, maxWidth: PDF.width, align: "center", fontStyle: "negrito", lineHeight: 7 });
+            PDF.mtBlock += 7 * n;
         }
         if (endereco) {
-            await addTXT({ page, text: endereco, x: 0, y: PDF.mtBlock + 7, maxWidth: PDF.width, align: "center", fontStyle: "negrito" });
-            PDF.mtBlock += 7;
+            const n = await addTXT({ page, text: endereco, x: 0, y: PDF.mtBlock + 7, maxWidth: PDF.width, align: "center", fontStyle: "negrito", lineHeight: 7 });
+            PDF.mtBlock += 7 * n;
         }
 
 
         await addTXT({
             page,
-            text: `NFC-e n. ${nNF} Serie ${serie} Hs ${dataFormatada} ${horaFormatada}`,
+            text: `NFC-e n. ${nNF} Serie ${serie} Hs ${dataHoraEmissao}`,
             x: 0,
             y: PDF.mtBlock + 7,
             maxWidth: PDF.width,
@@ -510,26 +587,23 @@ const DANFCe = async (data: { xml?: string, xmlRes?: Record<string, any> | null,
         });
 
 
-        // QR Code
-        const qrCodeDataURL = await qrcode.toDataURL(qrCode);
-        await addIMG({
-            page,
-            img: qrCodeDataURL,
-            x: (PDF.width / 2) - 75,
-            y: PDF.mtBlock + 25,
-            w: 150,
-            h: 150
-        });
+        // QR Code (sem QR no XML, não desenha um código inválido)
+        if (qrCode) {
+            drawQRCode(page, qrCode, (PDF.width / 2) - 75, PDF.mtBlock + 25, 150);
+        } else {
+            await addTXT({ page, text: "QR Code não informado no XML", x: 0, y: PDF.mtBlock + 95, maxWidth: PDF.width, align: "center", fontStyle: "italic" });
+        }
 
         await addTXT({ page, text: protocolo, x: 0, y: PDF.mtBlock + 14, maxWidth: PDF.width, align: "center", fontStyle: "negrito" });
         await addTXT({ page, text: dataAut, x: 0, y: PDF.mtBlock + 21, maxWidth: PDF.width, align: "center", fontStyle: "negrito" });
 
 
 
-        // Tributos (valor fictício neste exemplo, pode ser extraído se disponível)
+        // Tributos aproximados (Lei 12.741/2012), a partir do total informado no XML
+        const vTotTrib = parseFloat(infNFe.total?.ICMSTot?.vTotTrib || "0");
         await addTXT({
             page,
-            text: `Tributos Totais incidentes (Lei Federal 12.741/2012) - Total R$ 0,00 0,00% - Federal 0,00% - Estadual 0,00% - Municipal 0,00%`,
+            text: `Tributos Totais Incidentes (Lei Federal 12.741/2012): R$ ${vTotTrib.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
             x: 0,
             y: PDF.mtBlock + 161,
             maxWidth: PDF.width - 3,
@@ -557,6 +631,14 @@ const DANFCe = async (data: { xml?: string, xmlRes?: Record<string, any> | null,
         }
     }
 
+    //Créditos no fim do cupom (desativável com creditos: false)
+    async function blocoCreditos(page = PDF.pages[(PDF.pages.length - 1)]) {
+        if (data.creditos === false) return 0;
+        if (page == null) return 10;
+        await addTXT({ page, text: "Powered by @node-sped-pdf", x: 0, y: PDF.height - 12, maxWidth: PDF.width, size: 6, align: "center", fontStyle: "italic" });
+        return 1;
+    }
+
     async function addIMG({
         page,
         img,
@@ -566,90 +648,34 @@ const DANFCe = async (data: { xml?: string, xmlRes?: Record<string, any> | null,
         w,
     }: {
         page: any;
-        img: string;
+        img: FonteImagem;
         x: number;
         y: number;
         h: number;
         w: number;
     }) {
-        if (typeof img != undefined) {
-            if (img.includes('http') || img.includes("wwww"))
-                img = await fetch(img || "").then(response => response.blob()).then(blob => blob2base64(blob));
-
-            const bytes = Uint8Array.from(atob(img.split(',')[1]), c => c.charCodeAt(0));
-
-            // Detecta o tipo (png ou jpg?)
-            const isPng = img?.startsWith('data:image/png');
-
-            // Embed imagem
-            const image = isPng
-                ? await PDF.doc.embedPng(bytes)
-                : await PDF.doc.embedJpg(bytes);
-
-            await page.drawImage(image, {
-                x: x,
-                y: PDF.height - y - h, // Corrige porque pdf-lib desenha do canto inferior da imagem
-                width: w,
-                height: h,
-            });
-        }
-    }
-
-    function blob2base64(blobOrBuffer: any): Promise<any> {
-        return new Promise((resolve, reject) => {
-            // Detecta se está no navegador
-            const isBrowser = typeof window !== 'undefined' && typeof window.FileReader !== 'undefined';
-
-            if (isBrowser) {
-                const reader = new FileReader();
-                reader.readAsDataURL(blobOrBuffer);
-                reader.onloadend = () => resolve(reader.result);
-                reader.onerror = (err) => reject(err);
-            } else {
-                // Node.js (espera Buffer ou Uint8Array)
-                try {
-                    const buffer = Buffer.isBuffer(blobOrBuffer)
-                        ? blobOrBuffer
-                        : Buffer.from(blobOrBuffer);
-                    const base64 = `data:application/octet-stream;base64,${buffer.toString('base64')}`;
-                    resolve(base64);
-                } catch (err) {
-                    reject(err);
-                }
-            }
+        if (!img) return;
+        const image = await incorporarImagem(PDF.doc, img);
+        page.drawImage(image, {
+            x: x,
+            y: PDF.height - y - h, // Corrige porque pdf-lib desenha do canto inferior da imagem
+            width: w,
+            height: h,
         });
     }
 
 
     async function blocoDEMO(page = PDF.pages[(PDF.pages.length - 1)]) {
-        imgDemo = await fetch(imgDemo || "").then(response => response.blob()).then(blob => blob2base64(blob));
-
-        // Decodifica Base64 e embeleza no PDF
-        const base64Data = imgDemo?.split(',')[1] as ""; // tira "data:image/png;base64," se tiver
-        const bytes = Uint8Array.from(atob(base64Data), c => c.charCodeAt(0));
-
-        // Detecta o tipo (png ou jpg?)
-        const isPng = imgDemo?.startsWith('data:image/png');
-
-        // Embed imagem
-        const image = isPng
-            ? await PDF.doc.embedPng(bytes)
-            : await PDF.doc.embedJpg(bytes);
-
-        page.drawImage(image, {
-            x: 0,
-            y: 0, // Corrige porque pdf-lib desenha do canto inferior da imagem
-            width: PDF.width,
-            height: PDF.height,
-        });
+        if (!imgDemo) return;
+        const image = await incorporarImagem(PDF.doc, imgDemo);
+        page.drawImage(image, { x: 0, y: 0, width: PDF.width, height: PDF.height });
     }
 
     // --------------------- FIM blocos ------------------------
 
-    return new Promise(async (resolve, reject) => {
-        await gerarBlocos();
-        resolve(await PDF.doc.save());
-    });
+    // Erros na geração rejeitam a promise (antes ficavam pendentes para sempre)
+    await gerarBlocos();
+    return await PDF.doc.save() as Uint8Array;
 }
 
 export { DANFCe }
