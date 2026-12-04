@@ -54,7 +54,7 @@ Tipos disponíveis: `DANFeOptions`, `DANFCeOptions`, `DAV55Options`, `DANFSeOpti
 
 ## 🌐 Uso no Browser
 
-Importe o bundle de browser diretamente do CDN (requer conexão com a internet):
+Importe o bundle de browser diretamente do CDN (requer conexão com a internet). Ele já inclui todas as dependências:
 
 ```html
 <!DOCTYPE html>
@@ -64,26 +64,52 @@ Importe o bundle de browser diretamente do CDN (requer conexão com a internet):
     <title>Exemplo node-sped-pdf</title>
 </head>
 <body>
-    <textarea id="xmlInput"></textarea>
-    <button onclick="gerarPDF()">Gerar PDF</button>
-    <iframe id="pdfOutput" style="width:100%;height:90vh;"></iframe>
+    <select id="modelo">
+        <option value="danfe">DANFe (NF-e)</option>
+        <option value="danfce">DANFCe (NFC-e)</option>
+        <option value="danfse">DANFSe (NFS-e)</option>
+    </select>
+    <button id="gerar">Gerar PDF</button>
+    <br>
+    <textarea id="xml" rows="8" style="width:100%" placeholder="Cole aqui o XML"></textarea>
+    <iframe id="pdf" style="width:100%;height:80vh;border:none"></iframe>
 
     <script type="module">
-      import { DAV55, DANFe, DANFCe, DANFSe } from 'https://cdn.jsdelivr.net/npm/node-sped-pdf@latest/dist/browser/index.js';
+      import { DANFe, DANFCe, DANFSe } from 'https://cdn.jsdelivr.net/npm/node-sped-pdf@latest/dist/browser/index.js';
 
-      window.gerarPDF = async function() {
-        const pdf = await DANFe({ xml: `XML DA NOTA FISCAL`, consulta: `XML DE CONSULTA` });
-        const url = URL.createObjectURL(new Blob([pdf], { type: 'application/pdf' }));
-        document.querySelector("#pdfOutput").src = url;
-      };
+      const geradores = { danfe: DANFe, danfce: DANFCe, danfse: DANFSe };
+
+      document.querySelector("#gerar").addEventListener("click", async () => {
+        const xml = document.querySelector("#xml").value;
+        const gerar = geradores[document.querySelector("#modelo").value];
+        try {
+          const pdf = await gerar({ xml });
+          const iframe = document.querySelector("#pdf");
+          if (iframe.src) URL.revokeObjectURL(iframe.src);
+          iframe.src = URL.createObjectURL(new Blob([pdf], { type: "application/pdf" }));
+        } catch (erro) {
+          alert(erro.message);
+        }
+      });
     </script>
 </body>
 </html>
 ```
 
+Para o DAV55, que recebe um objeto em vez de XML, veja [docs/DAV.md](docs/DAV.md).
+
 ### Exemplo local com Vite
 
-Coloque o XML da NFe em `public/nfe.xml` e/ou o XML da NFS-e em `public/NFSe.xml` e execute `npm run dev`. Na página, escolha o documento no seletor (ou abra direto com `/?doc=danfse`). O Vite disponibiliza os arquivos da pasta `public`, enquanto o exemplo importa a biblioteca diretamente de `src/index.ts`.
+Execute `npm run dev` e escolha o documento no seletor da página (ou abra direto com `/?doc=danfe`, `danfce`, `danfse` ou `dav55`). A página lê os arquivos da pasta `public`, que não vão para o GitHub nem para o npm:
+
+| Documento | Arquivo |
+|-----------|---------|
+| DANFe     | `public/nfe.xml` |
+| DANFCe    | `public/nfce.xml` |
+| DANFSe    | `public/NFSe.xml` |
+| DAV55     | `public/dav55.json` |
+
+A página importa a biblioteca diretamente de `src/index.ts`, então as alterações no código aparecem sem gerar o build. Os PDFs desses exemplos estão em [`exemplos/`](exemplos/).
 
 Para desenvolver este pacote ou gerar novamente os bundles, instale as dependências de desenvolvimento e execute `npm run build`. A geração do código de barras não depende mais do módulo nativo `canvas`.
 
